@@ -281,9 +281,22 @@ def recover_from_interrupted_maintenance(
         logger.warning("Clearing stale H2 maintenance lock before recovery")
         release_maintenance_lock()
 
+    probe_ok, probe_kind = probe_h2_database(
+        resolved_db_path,
+        db_username=db_username,
+        password=password,
+        h2_jar_path=h2_jar_path,
+    )
+    if not probe_ok and probe_kind == "locked":
+        logger.warning(
+            "H2 database is in use (lock holder: %s); recovery skipped, no file touched",
+            read_h2_lock_holder(resolved_db_path) or "unknown",
+        )
+        return False
+
     candidates = _find_recoverable_work_dirs(db_basename)
 
-    production_opens = verify_h2_database(
+    production_opens = probe_ok if probe_ok else verify_h2_database(
         resolved_db_path,
         db_username=db_username,
         password=password,
@@ -545,10 +558,12 @@ def classify_h2_error(message: str) -> str:
     lowered = (message or "").lower()
     if any(marker in lowered for marker in H2_AUTH_ERROR_MARKERS):
         return "auth"
-    if any(marker in lowered for marker in H2_NONRETRYABLE_ERROR_MARKERS):
-        return "fatal"
+    # A lock is reported as "MVStoreException: The file is locked", so the lock markers
+    # must be checked before the generic MVStoreException marker in the fatal list.
     if any(marker in lowered for marker in H2_LOCK_ERROR_MARKERS):
         return "locked"
+    if any(marker in lowered for marker in H2_NONRETRYABLE_ERROR_MARKERS):
+        return "fatal"
     if "timed out" in lowered or "timeout" in lowered:
         return "timeout"
     return "unknown"
@@ -884,6 +899,82 @@ def production_needs_restore_from_backup(
 
 
 
+class H2DatabaseInUse(Exception):
+    """The H2 database is held by another JVM (on this host or another node of a shared file system)."""
+
+    def __init__(self, db_file: str, holder_host: Optional[str] = None):
+        self.db_file = db_file
+        self.holder_host = holder_host
+        local = _local_host_names()
+        self.remote = bool(holder_host) and holder_host.lower() not in local
+        super().__init__(self.describe())
+
+    def describe(self) -> str:
+        where = f"on {self.holder_host}" if self.holder_host else "in another process"
+        lines = [
+            f"Geoweaver is already running {where} and holds the H2 database {self.db_file}.",
+            "A second Geoweaver on the same database is not started (two JVMs on one H2 file can corrupt it).",
+        ]
+        if self.remote:
+            lines.append(
+                f"Use the running server instead: tunnel to {self.holder_host} "
+                f"(for example `ssh -L <port>:{self.holder_host}:<port> <login host>`), "
+                f"or run `gw stop` on {self.holder_host} first."
+            )
+        else:
+            lines.append("Use the running server, or stop it first with `gw stop`.")
+        return "\n".join(lines)
+
+
+def _local_host_names() -> set:
+    import socket
+
+    names = set()
+    for fn in (socket.gethostname, socket.getfqdn):
+        try:
+            name = fn()
+        except Exception:
+            continue
+        if name:
+            names.add(name.lower())
+            names.add(name.split(".")[0].lower())
+    return names
+
+
+def read_h2_lock_holder(db_path: Optional[str] = None) -> Optional[str]:
+    """
+    Host name written by H2 into ``<db>.lock.db`` (FILE lock method), or None.
+
+    The file can be stale after a crash, so only trust it together with a ``locked`` probe.
+    """
+    lock_file = resolve_h2_db_path(db_path) + ".lock.db"
+    try:
+        with open(lock_file, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("hostName="):
+                    return line.split("=", 1)[1].strip() or None
+    except OSError:
+        return None
+    return None
+
+
+def h2_holder_is_remote(db_path: Optional[str] = None) -> bool:
+    holder = read_h2_lock_holder(db_path)
+    return bool(holder) and holder.lower() not in _local_host_names() and holder.split(".")[0].lower() not in _local_host_names()
+
+
+def raise_if_h2_in_use(
+    db_path: str,
+    db_username: Optional[str] = None,
+    password: Optional[str] = None,
+    h2_jar_path: Optional[str] = None,
+) -> None:
+    """Raise :class:`H2DatabaseInUse` when another JVM holds the database (never treat that as damage)."""
+    ok, kind = probe_h2_database(db_path, db_username=db_username, password=password, h2_jar_path=h2_jar_path)
+    if not ok and kind == "locked":
+        raise H2DatabaseInUse(get_h2_mv_db_path(db_path), read_h2_lock_holder(db_path))
+
+
 def is_geoweaver_process_running() -> bool:
     """Return True when a Geoweaver JVM still holds the database open."""
     try:
@@ -910,13 +1001,17 @@ def _wait_for_database_unlock(
     h2_jar_path: Optional[str] = None,
 ) -> bool:
     for attempt in range(1, H2_LOCK_RETRY_COUNT + 1):
-        if not is_geoweaver_process_running() and verify_h2_database(
-            db_path,
-            db_username=db_username,
-            password=password,
-            h2_jar_path=h2_jar_path,
-        ):
-            return True
+        if not is_geoweaver_process_running():
+            ok, kind = probe_h2_database(
+                db_path,
+                db_username=db_username,
+                password=password,
+                h2_jar_path=h2_jar_path,
+            )
+            if ok:
+                return True
+            if kind == "locked" and h2_holder_is_remote(db_path):
+                break  # held by a JVM on another node: waiting a few seconds will not help
 
         if attempt < H2_LOCK_RETRY_COUNT:
             logger.info(
@@ -1614,6 +1709,7 @@ def _run_automatic_h2_maintenance_body(
             password=password,
             h2_jar_path=h2_jar_path,
         ):
+            raise_if_h2_in_use(resolved_db_path, db_username=db_username, password=password, h2_jar_path=h2_jar_path)
             logger.warning("Recent maintenance recorded but production database is unreadable")
             return recover_from_interrupted_maintenance(
                 resolved_db_path,
@@ -1631,6 +1727,7 @@ def _run_automatic_h2_maintenance_body(
     )
 
     if trigger == "start" and not production_ok:
+        raise_if_h2_in_use(resolved_db_path, db_username=db_username, password=password, h2_jar_path=h2_jar_path)
         logger.warning("Production H2 database failed verification before start")
         if recover_from_interrupted_maintenance(
             resolved_db_path,
@@ -1730,8 +1827,12 @@ def run_automatic_h2_maintenance(
         return True
 
     if is_geoweaver_process_running():
+        if trigger == "start":
+            import socket
+
+            raise H2DatabaseInUse(get_h2_mv_db_path(resolved_db_path), socket.gethostname())
         logger.warning("Geoweaver is still running; H2 maintenance cannot run safely")
-        return trigger != "start"
+        return True
 
     with h2_maintenance_guard(trigger) as should_run:
         if not should_run:
@@ -1887,15 +1988,29 @@ def verify_h2_database(
     h2_jar_path: Optional[str] = None,
 ) -> bool:
     """Confirm the rebuilt database can be opened before touching production files."""
+    ok, _kind = probe_h2_database(db_path, db_username=db_username, password=password, h2_jar_path=h2_jar_path)
+    return ok
+
+
+def probe_h2_database(
+    db_path: str,
+    db_username: Optional[str] = None,
+    password: Optional[str] = None,
+    h2_jar_path: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """
+    Open the database once. Returns ``(True, "ok")`` or ``(False, kind)`` with kind from
+    :func:`classify_h2_error` (``locked`` means another JVM holds it), ``missing`` or ``no_jar``.
+    """
     mv_db_path = get_h2_mv_db_path(db_path)
     if not os.path.exists(mv_db_path) or os.path.getsize(mv_db_path) == 0:
         logger.error("Rebuilt database file is missing or empty: %s", mv_db_path)
-        return False
+        return False, "missing"
 
     jar_path = get_h2_jar_path(h2_jar_path)
     if not jar_path:
         logger.error("H2 JAR not available for database verification")
-        return False
+        return False, "no_jar"
 
     verify_cmd = [
         get_java_bin_path(),
@@ -1919,15 +2034,21 @@ def verify_h2_database(
             text=True,
             timeout=120,
         )
-        return True
+        return True, "ok"
     except subprocess.CalledProcessError as exc:
         error_text = _extract_process_output(exc)
         error_kind = classify_h2_error(error_text)
-        logger.error("H2 verification failed (%s): %s", error_kind, error_text.strip())
-        return False
+        if error_kind == "locked":
+            logger.info("H2 database is in use by another JVM: %s", mv_db_path)
+        else:
+            logger.error("H2 verification failed (%s): %s", error_kind, error_text.strip())
+        return False, error_kind
+    except subprocess.TimeoutExpired:
+        logger.error("H2 verification timed out: %s", mv_db_path)
+        return False, "timeout"
     except Exception as exc:
         logger.error("Unexpected error during H2 verification: %s", exc)
-        return False
+        return False, "unknown"
 
 
 def promote_rebuilt_database(

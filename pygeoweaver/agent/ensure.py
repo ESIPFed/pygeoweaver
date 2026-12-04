@@ -98,8 +98,16 @@ def _child_start():
             sys.exit(0)
         ensure_geoweaver_runtime()
         download_geoweaver_jar()
-        if not prepare_h2_database_for_start():
-            print("Error: H2 database maintenance failed. Geoweaver was not started.")
+        from pygeoweaver.h2_utils import H2DatabaseInUse
+
+        try:
+            h2_ok = prepare_h2_database_for_start()
+        except H2DatabaseInUse as exc:
+            print(f"Error: {exc.describe()}")
+            sys.exit(1)
+        if not h2_ok:
+            print("Error: H2 database maintenance failed. Geoweaver was not started. "
+                  "Details: ~/geoweaver/logs/pygeoweaver.log")
             sys.exit(1)
         if check_os() == 3:
             start_on_windows(exit_on_finish=False)
