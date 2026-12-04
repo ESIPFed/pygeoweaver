@@ -91,18 +91,85 @@ def test_local_jvm_at_start_is_in_use(env, monkeypatch):
     assert h2_utils.run_automatic_h2_maintenance("stop", db_path=db) is True
 
 
-def test_gw_start_prints_holder_and_exits_1(env, capsys):
-    import pygeoweaver.server as server
+URL_SHARED = "jdbc:h2:file:/groups/x/h2/gw;AUTO_SERVER=true;INIT=create domain if not exists jsonb as text"
+URL_PRIVATE = "jdbc:h2:file:/groups/x/h2/gw;RETENTION_TIME=0"
 
-    exc = h2_utils.H2DatabaseInUse("/groups/x/h2/gw.mv.db", "amd073.orc.gmu.edu")
+
+def _start(env, exc, jar_version="3.3.3", url=URL_SHARED):
+    import pygeoweaver.server as server
+    import pygeoweaver.utils as utils
+
     with patch.object(server, "ensure_geoweaver_runtime"), \
             patch.object(server, "download_geoweaver_jar"), \
             patch.object(server, "check_geoweaver_status", return_value=False), \
             patch.object(server, "prepare_h2_database_for_start", side_effect=exc), \
+            patch.object(utils, "get_geoweaver_jar_version", return_value=jar_version), \
+            patch.object(h2_utils, "get_database_url_from_properties", return_value=url), \
+            patch.object(server, "check_os", return_value=1), \
             patch.object(server, "start_on_mac_linux") as start, \
             patch.object(server, "safe_exit") as safe_exit:
         server._start_locked()
+    return start, safe_exit
+
+
+def test_gw_start_joins_a_database_held_on_another_node(env, capsys):
+    exc = h2_utils.H2DatabaseInUse("/groups/x/h2/gw.mv.db", "amd073.orc.gmu.edu")
+    start, safe_exit = _start(env, exc)
+    start.assert_called_once()
+    safe_exit.assert_not_called()
+    out = capsys.readouterr().out
+    assert "held by the Geoweaver on amd073.orc.gmu.edu" in out and "joins it" in out
+    assert "Error" not in out
+
+
+@pytest.mark.parametrize(
+    "jar_version,url,why",
+    [
+        ("3.3.0", URL_SHARED, "needs Geoweaver 3.3.1 or later"),
+        (None, URL_SHARED, "needs Geoweaver 3.3.1 or later"),
+        ("3.3.3", URL_PRIVATE, "no AUTO_SERVER=TRUE"),
+        ("3.3.3", URL_SHARED.replace("true", "false", 1), "no AUTO_SERVER=TRUE"),
+    ],
+)
+def test_gw_start_refuses_when_joining_cannot_work(env, capsys, jar_version, url, why):
+    exc = h2_utils.H2DatabaseInUse("/groups/x/h2/gw.mv.db", "amd073.orc.gmu.edu")
+    start, safe_exit = _start(env, exc, jar_version=jar_version, url=url)
     start.assert_not_called()
     safe_exit.assert_called_once_with(1)
     out = capsys.readouterr().out
-    assert "already running on amd073.orc.gmu.edu" in out and "maintenance failed" not in out
+    assert "already running on amd073.orc.gmu.edu" in out and why in out
+    assert "maintenance failed" not in out
+
+
+def test_gw_start_never_joins_a_holder_on_this_machine(env, capsys):
+    exc = h2_utils.H2DatabaseInUse("/groups/x/h2/gw.mv.db", "hop044.orc.gmu.edu")
+    start, safe_exit = _start(env, exc)
+    start.assert_not_called()
+    safe_exit.assert_called_once_with(1)
+    assert "stop it first with `gw stop`" in capsys.readouterr().out
+
+
+def test_agent_ensure_child_joins_a_database_held_on_another_node(env, monkeypatch):
+    import pygeoweaver.agent.ensure as ensure
+    import pygeoweaver.jdk_utils as jdk_utils
+    import pygeoweaver.server as server
+    import pygeoweaver.utils as utils
+
+    monkeypatch.delenv(ensure.ALLOW_SECOND_ENV, raising=False)
+    exc = h2_utils.H2DatabaseInUse("/groups/x/h2/gw.mv.db", "amd073.orc.gmu.edu")
+    with patch.object(ensure, "start_lock"), \
+            patch.object(ensure, "own_geoweaver_processes", return_value=[]), \
+            patch.object(jdk_utils, "ensure_geoweaver_runtime"), \
+            patch.object(utils, "download_geoweaver_jar"), \
+            patch.object(utils, "check_os", return_value=1), \
+            patch.object(utils, "get_geoweaver_jar_version", return_value="3.3.3"), \
+            patch.object(h2_utils, "prepare_h2_database_for_start", side_effect=exc), \
+            patch.object(h2_utils, "get_database_url_from_properties", return_value=URL_SHARED), \
+            patch.object(server, "start_on_mac_linux") as start:
+        ensure._child_start()
+    start.assert_called_once()
+
+
+def test_default_start_url_keeps_auto_server(env):
+    url = h2_utils.get_safe_datasource_url_for_start()
+    assert h2_utils.jdbc_url_has_auto_server(url)

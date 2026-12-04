@@ -926,6 +926,87 @@ class H2DatabaseInUse(Exception):
         return "\n".join(lines)
 
 
+# Geoweaver 3.3.1 and later join an H2 database that a Geoweaver on another machine holds
+# (H2 AUTO_SERVER; Geoweaver docs/shared-database.md). Older releases cannot.
+GEOWEAVER_SHARED_DATABASE_MIN_VERSION = (3, 3, 1)
+
+
+def _version_tuple(version: Optional[str]) -> Optional[Tuple[int, int, int]]:
+    match = re.match(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?", version or "")
+    if not match:
+        return None
+    return tuple(int(part or 0) for part in match.groups())  # type: ignore[return-value]
+
+
+def jdbc_url_has_auto_server(url: Optional[str]) -> bool:
+    for part in (url or "").split(";")[1:]:
+        key, _, value = part.partition("=")
+        if key.strip().upper() == "AUTO_SERVER":
+            return value.strip().upper() == "TRUE"
+    return False
+
+
+def start_datasource_url() -> Optional[str]:
+    """The JDBC URL the Geoweaver JVM started by pygeoweaver will use."""
+    url = get_database_url_from_properties()
+    if url and "jdbc:h2:" in url:
+        return url
+    return get_safe_datasource_url_for_start()
+
+
+def can_join_held_database(
+    exc: "H2DatabaseInUse",
+    jar_version: Optional[str],
+    datasource_url: Optional[str],
+) -> Tuple[bool, str]:
+    """
+    Whether a new Geoweaver may start next to the holder of the database.
+
+    Only a holder on another machine, a Geoweaver that can join (3.3.1+) and a URL with
+    AUTO_SERVER=TRUE qualify. A JVM on this machine is the running server: use it.
+    """
+    if not exc.remote:
+        return False, "The holder runs on this machine."
+    version = _version_tuple(jar_version)
+    if version is None or version < GEOWEAVER_SHARED_DATABASE_MIN_VERSION:
+        need = ".".join(str(n) for n in GEOWEAVER_SHARED_DATABASE_MIN_VERSION)
+        return False, (
+            f"~/geoweaver.jar is Geoweaver {jar_version or 'of unknown version'}; joining a "
+            f"database held on another machine needs Geoweaver {need} or later (`gw upgrade`)."
+        )
+    if not jdbc_url_has_auto_server(datasource_url):
+        return False, (
+            "The database URL has no AUTO_SERVER=TRUE, so the holder does not serve it to other "
+            "machines. Add it to spring.datasource.url in ~/geoweaver/application.properties "
+            "on every machine (and restart the holder)."
+        )
+    return True, ""
+
+
+def check_start_next_to_holder(exc: "H2DatabaseInUse") -> bool:
+    """
+    Print what happens when the database is held at start; True when Geoweaver should start.
+
+    A Geoweaver that joins skips pygeoweaver's H2 maintenance: only the holder may compact
+    or recover the file.
+    """
+    from pygeoweaver.utils import get_geoweaver_jar_version
+
+    jar_version = get_geoweaver_jar_version()
+    ok, why = can_join_held_database(exc, jar_version, start_datasource_url())
+    if ok:
+        print(
+            f"The H2 database {exc.db_file} is held by the Geoweaver on {exc.holder_host}. "
+            f"This Geoweaver ({jar_version}) joins it: both see the same workflows and runs. "
+            "H2 maintenance is skipped here; it runs only on the holder."
+        )
+        return True
+    print(f"Error: {exc.describe()}")
+    if exc.remote:
+        print(why)
+    return False
+
+
 def _local_host_names() -> set:
     import socket
 
@@ -1867,7 +1948,9 @@ def get_safe_datasource_url_for_start() -> Optional[str]:
 
     default_db = os.path.join(get_home_dir(), "h2", "gw")
     base_url = f"jdbc:h2:file:{default_db}"
-    patched_url, _ = _append_missing_jdbc_params(base_url, H2_SAFE_JDBC_PARAMS)
+    # The -D override replaces the jar's default URL: keep its AUTO_SERVER so Geoweaver on
+    # other machines sharing this home folder can join the database.
+    patched_url, _ = _append_missing_jdbc_params(base_url, {"AUTO_SERVER": "TRUE", **H2_SAFE_JDBC_PARAMS})
     return patched_url
 
 

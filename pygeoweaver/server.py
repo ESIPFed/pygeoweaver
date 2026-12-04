@@ -417,7 +417,7 @@ def _start_locked(force_download=False, force_restart=False, exit_on_finish=True
             safe_exit(0)
         return
 
-    from pygeoweaver.h2_utils import H2DatabaseInUse
+    from pygeoweaver.h2_utils import H2DatabaseInUse, check_start_next_to_holder
 
     in_use = None
     with get_spinner(text="Checking H2 database before start...", spinner="dots"):
@@ -426,11 +426,11 @@ def _start_locked(force_download=False, force_restart=False, exit_on_finish=True
         except H2DatabaseInUse as exc:
             in_use, h2_ok = exc, False
     if in_use is not None:
-        print(f"Error: {in_use.describe()}")
-        if exit_on_finish:
-            safe_exit(1)
-        return
-    if not h2_ok:
+        if not check_start_next_to_holder(in_use):
+            if exit_on_finish:
+                safe_exit(1)
+            return
+    elif not h2_ok:
         print("Error: H2 database maintenance failed. Geoweaver was not started. "
               "Details: ~/geoweaver/logs/pygeoweaver.log")
         if exit_on_finish:
