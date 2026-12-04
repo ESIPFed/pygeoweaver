@@ -140,7 +140,9 @@ def test_geoweaver_still_running_blocks_start_maintenance(tmp_path, monkeypatch)
     monkeypatch.setattr(h2_utils, "ensure_h2_safe_datasource_url", lambda: False)
 
     with patch.object(h2_utils, "rebuild_h2_database_safely") as mock_rebuild:
-        assert h2_utils.run_automatic_h2_maintenance("start", db_path=db_path) is False
+        # a running JVM holds the database: report it as in use, never as a maintenance failure
+        with pytest.raises(h2_utils.H2DatabaseInUse):
+            h2_utils.run_automatic_h2_maintenance("start", db_path=db_path)
         mock_rebuild.assert_not_called()
 
 
